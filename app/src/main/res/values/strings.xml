@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gold Sweep</string>
+    <string name="app_title_ar">ماسح كنس الذهب</string>
+    <string name="app_subtitle_ar">نمط كنس فجر XAUUSD — إشارات تحليل فقط</string>
+    <string name="tab_radar">الرادار</string>
+    <string name="tab_signals">الإشارات</string>
+    <string name="tab_settings">الإعدادات</string>
+    <string name="engine_running_banner">المحرك يعمل في الخلفية</string>
+    <string name="engine_stopped_banner">المحرك متوقف — اضغط للتشغيل</string>
+    <string name="action_pause">إيقاف مؤقت</string>
+    <string name="action_resume">استئناف</string>
+    <string name="action_save">حفظ جميع الإعدادات</string>
+    <string name="action_export_csv">تصدير CSV</string>
+    <string name="action_export_json">تصدير JSON</string>
+    <string name="notif_channel_engine_name">محرك ماسح كنس الذهب</string>
+    <string name="notif_channel_engine_desc">إشعار دائم بأن ماسح كنس الذهب يعمل في الخلفية</string>
+    <string name="notif_channel_signals_name">إشارات ماسح كنس الذهب</string>
+    <string name="notif_channel_signals_desc">إشارات كنس الذهب ومتابعاتها على XAUUSD</string>
+    <string name="notif_channel_silent_name">إشارات ماسح كنس الذهب (صامتة)</string>
+    <string name="notif_channel_silent_desc">إشارات بدون صوت عند إيقاف التنبيه الصوتي</string>
+    <string name="notif_channel_watchdog_name">تنبيهات حالة المحرك</string>
+    <string name="notif_channel_watchdog_desc">تنبيه لإعادة تشغيل المحرك إذا منعه النظام في الخلفية</string>
+</resources>

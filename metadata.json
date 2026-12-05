@@ -1,0 +1,6 @@
+{
+  "name": "Gold Sweep Scanner",
+  "description": "ماسح كنس الذهب XAUUSD — مراقبة نمط كنس الفجر مع شارت MT5 وتنبيهات تيليجرام وسجل إحصاءات متقدم.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
