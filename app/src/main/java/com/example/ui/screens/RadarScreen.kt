@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -85,6 +86,8 @@ import com.example.ui.theme.OnGoldDark
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun RadarScreen(
@@ -105,14 +108,27 @@ fun RadarScreen(
         else Mql5Feed.aggregate(state.candles1m, state.chartTfMinutes)
     }
 
-    val chartLevels = remember(snap.pdh, snap.pdl, snap.earlyHigh, snap.earlyLow, snap.activeSignal) {
+    val chartLevels = remember(
+        snap.pdh,
+        snap.pdl,
+        snap.earlyHigh,
+        snap.earlyLow,
+        snap.asiaHigh,
+        snap.asiaLow,
+        snap.vwap,
+        snap.profileVah,
+        snap.profileVal,
+        snap.activeSignal
+    ) {
         buildList {
             snap.pdh?.let { add(ChartLevel(it, "PDH", 0xFFE8A33D.toInt(), dashed = true)) }
             snap.pdl?.let { add(ChartLevel(it, "PDL", 0xFFE8A33D.toInt(), dashed = true)) }
-            snap.earlyHigh?.let { add(ChartLevel(it, "قمة الفجر", 0xFF4FC3F7.toInt(), dashed = true)) }
-            snap.earlyLow?.let { add(ChartLevel(it, "قاع الفجر", 0xFF4FC3F7.toInt(), dashed = true)) }
+            snap.vwap?.let { add(ChartLevel(it, "VWAP", 0xFF00D4FF.toInt(), dashed = false)) }
+            snap.asiaHigh?.let { add(ChartLevel(it, "آسيا H", 0xFFAB87FF.toInt(), dashed = true)) }
+            snap.asiaLow?.let { add(ChartLevel(it, "آسيا L", 0xFFAB87FF.toInt(), dashed = true)) }
+            snap.profileVah?.let { add(ChartLevel(it, "VAH", 0xFF56C2A8.toInt(), dashed = true)) }
+            snap.profileVal?.let { add(ChartLevel(it, "VAL", 0xFF56C2A8.toInt(), dashed = true)) }
             snap.activeSignal?.let { sig ->
-                // Chart displays raw MQL5 bid scale, so draw raw levels accurately on chart
                 add(ChartLevel(sig.rawEntry, "ENTRY", 0xFFF5C542.toInt(), dashed = false))
                 add(ChartLevel(sig.rawSl, "SL", 0xFFF0524A.toInt(), dashed = false))
                 add(ChartLevel(sig.rawTp1, "TP1", 0xFF26A69A.toInt(), dashed = true))
@@ -147,6 +163,11 @@ fun RadarScreen(
                 )
             }
 
+            // 2b. Compact Live Indicator Strip (Trend, RSI 5M, ATR 15M, Asia Range)
+            item {
+                LiveIndicatorsStrip(snap = snap)
+            }
+
             // 3. MT5-Style Candlestick Chart Card
             item {
                 ChartCard(
@@ -168,9 +189,15 @@ fun RadarScreen(
                 PatternStatusCard(snap = snap, onOpenSettings = onOpenSettings)
             }
 
-            // 5. Active Signal Card (with live unrealized R!)
-            item {
-                ActiveSignalCard(signal = snap.activeSignal, liveBid = snap.price)
+            // 5. Active Signals (all enabled strategies, with live unrealized R!)
+            if (snap.activeSignals.isEmpty()) {
+                item {
+                    ActiveSignalCard(signal = null, liveBid = snap.price)
+                }
+            } else {
+                items(snap.activeSignals, key = { "active_${it.id}" }) { sig ->
+                    ActiveSignalCard(signal = sig, liveBid = snap.price)
+                }
             }
 
             // 6. Feed Health & Diagnostics Card
@@ -268,8 +295,8 @@ private fun HeroPriceCard(
     val statusText = when {
         snap.paused -> "متوقف مؤقتاً — لا إشارات جديدة"
         snap.marketClosedWeekend -> "السوق مغلق (عطلة نهاية الأسبوع)"
-        snap.connected -> "متصل — مراقبة كنس الفجر نشطة"
-        snap.updatedAt == 0L -> "جارٍ الاتصال بـ MQL5…"
+        snap.connected -> "متصل — المراقبة متعددة الاستراتيجيات نشطة"
+        snap.updatedAt == 0L -> "جارٍ جلب الشموع التاريخية…"
         else -> "انقطاع مؤقت — إعادة المحاولة تلقائياً"
     }
 
@@ -373,7 +400,7 @@ private fun HeroPriceCard(
                     )
                     if (snap.brokerOffset != 0.0 && snap.price > 0.0) {
                         Text(
-                            text = "MQL5 خام: ${Formatters.price(snap.price)} · إزاحة ${if (snap.brokerOffset > 0) "+" else ""}${Formatters.price(snap.brokerOffset)}",
+                            text = "خام: ${Formatters.price(snap.price)} · فرق MT5: ${if (snap.brokerOffset > 0) "+" else ""}${Formatters.price(snap.brokerOffset)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextMuted
                         )
@@ -382,9 +409,12 @@ private fun HeroPriceCard(
 
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = "المصدر: MQL5 فقط",
+                        text = snap.activeSourceLabel,
                         style = MaterialTheme.typography.bodySmall,
-                        color = TextMuted
+                        color = GoldBright,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("active_source_label")
                     )
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Icon(
@@ -435,6 +465,86 @@ private fun HeroPriceCard(
                     style = MaterialTheme.typography.labelLarge
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun LiveIndicatorsStrip(snap: SweepSnapshot) {
+    val rsiText = snap.rsi5m?.let { String.format(Locale.US, "%.1f", it) } ?: "—"
+    val rsiColor = when {
+        snap.rsi5m == null -> TextPrimary
+        snap.rsi5m >= 70.0 -> BearCoral
+        snap.rsi5m <= 30.0 -> BullGreen
+        else -> TextPrimary
+    }
+    val atrText = snap.atr15m?.let { "\$${Formatters.price(it)}" } ?: "—"
+    val asiaRange = if (snap.asiaHigh != null && snap.asiaLow != null) {
+        "\$${Formatters.price(snap.asiaHigh - snap.asiaLow)}"
+    } else "—"
+    val trendColor = when {
+        snap.trendBiasAr.contains("صاعد") -> BullGreen
+        snap.trendBiasAr.contains("هابط") -> BearCoral
+        else -> TextSecondary
+    }
+
+    val cvdColor = when {
+        snap.cvdBiasAr.contains("↑") -> BullGreen
+        snap.cvdBiasAr.contains("↓") -> BearCoral
+        else -> TextSecondary
+    }
+    val vwapText = snap.vwap?.let { Formatters.price(it + snap.brokerOffset) } ?: "—"
+    val ema200Text = snap.ema200?.let { Formatters.price(it + snap.brokerOffset) } ?: "—"
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("live_indicators_strip"),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            IndicatorPill("الاتجاه", snap.trendBiasAr, trendColor, Modifier.weight(1.1f))
+            IndicatorPill("RSI 5M", rsiText, rsiColor, Modifier.weight(0.9f))
+            IndicatorPill("ATR 15M", atrText, GoldPrimary, Modifier.weight(1f))
+            IndicatorPill("بوابة CVD", snap.cvdBiasAr, cvdColor, Modifier.weight(1f))
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            IndicatorPill("VWAP", vwapText, Color(0xFF00D4FF), Modifier.weight(1f))
+            IndicatorPill("EMA200", ema200Text, DawnBlue, Modifier.weight(1f))
+            IndicatorPill("نطاق آسيا", asiaRange, Color(0xFFAB87FF), Modifier.weight(0.95f))
+        }
+    }
+}
+
+@Composable
+private fun IndicatorPill(label: String, value: String, valueColor: Color, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        color = NavySurface,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, NavyBorder)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(label, fontSize = 10.sp, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                text = value,
+                fontFamily = MonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.5.sp,
+                color = valueColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -657,14 +767,24 @@ private fun PatternStatusCard(snap: SweepSnapshot, onOpenSettings: () -> Unit) {
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val pdTitle = when {
+                    snap.manualBootstrapActive -> "اليوم السابق (يدوي)"
+                    snap.autoHistoryPdhPdl -> "اليوم السابق (تلقائي ✓)"
+                    else -> "اليوم السابق"
+                }
+                val pdFooter = when {
+                    snap.autoHistoryPdhPdl -> "مسلّح تلقائياً ✓"
+                    snap.armed -> "مسلّح ✓"
+                    else -> "${snap.prevDayBars} شمعة"
+                }
                 LevelMiniBox(
-                    title = if (snap.manualBootstrapActive) "اليوم السابق (يدوي)" else "اليوم السابق",
+                    title = pdTitle,
                     highLabel = "PDH",
-                    highVal = Formatters.price(snap.pdh),
+                    highVal = Formatters.price(snap.pdh?.let { it + snap.brokerOffset }),
                     lowLabel = "PDL",
-                    lowVal = Formatters.price(snap.pdl),
+                    lowVal = Formatters.price(snap.pdl?.let { it + snap.brokerOffset }),
                     accent = AmberWarn,
-                    footer = if (snap.armed) "مسلّح ✓" else "${snap.prevDayBars} شمعة",
+                    footer = pdFooter,
                     modifier = Modifier.weight(1f)
                 )
                 LevelMiniBox(
@@ -759,15 +879,48 @@ private fun ActiveSignalCard(signal: SweepSignal?, liveBid: Double) {
         border = BorderStroke(if (signal != null) 1.5.dp else 1.dp, accent)
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("الإشارة النشطة", style = MaterialTheme.typography.titleSmall, color = GoldPrimary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (signal == null) "الإشارات النشطة" else "${signal.strategy.emoji} ${signal.strategy.labelAr}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = GoldPrimary
+                )
+                if (signal != null) {
+                    val qColor = when {
+                        signal.qualityScore >= 80 -> BullGreen
+                        signal.qualityScore >= 65 -> GoldPrimary
+                        else -> TextSecondary
+                    }
+                    Surface(
+                        color = qColor.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.6.dp, qColor.copy(alpha = 0.5f))
+                    ) {
+                        Text(
+                            text = "⭐ ${signal.qualityScore}/100",
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = qColor,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
             if (signal == null) {
                 Text(
-                    text = "لا إشارة نشطة حالياً — الماسح يراقب السوق…",
+                    text = "لا إشارة نشطة حالياً — الماسح يراقب الاستراتيجيات المفعّلة…",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextMuted
                 )
             } else {
                 val unrealR = signal.unrealizedR(liveBid)
+                val tp1Mult = if (signal.risk > 0.0) String.format(Locale.US, "%.1fR", abs(signal.rawTp1 - signal.rawEntry) / signal.risk) else "1.5R"
+                val tp2Mult = if (signal.risk > 0.0) String.format(Locale.US, "%.1fR", abs(signal.rawTp2 - signal.rawEntry) / signal.risk) else "2.0R"
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -817,7 +970,8 @@ private fun ActiveSignalCard(signal: SweepSignal?, liveBid: Double) {
                 }
 
                 Text(
-                    text = "${signal.dateStr} · عمق الكنس \$${Formatters.price(signal.sweepDepth)} · ${signal.trendTag.labelAr}",
+                    text = if (signal.reasonAr.isNotBlank()) signal.reasonAr
+                    else "${signal.dateStr} · عمق \$${Formatters.price(signal.sweepDepth)} · ${signal.trendTag.labelAr}",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -827,11 +981,11 @@ private fun ActiveSignalCard(signal: SweepSignal?, liveBid: Double) {
                 KvRow("الدخول", Formatters.price(signal.entry), GoldPrimary)
                 KvRow("وقف الخسارة SL", Formatters.price(signal.sl), BearCoral)
                 KvRow(
-                    "الهدف الأول TP1 (1.5R)",
+                    "الهدف الأول TP1 ($tp1Mult)",
                     Formatters.price(signal.tp1) + if (signal.tp1Hit) "  ✓" else "",
                     if (signal.tp1Hit) BullGreen else TextPrimary
                 )
-                KvRow("الهدف الثاني TP2 (2.0R)", Formatters.price(signal.tp2), BullGreen)
+                KvRow("الهدف الثاني TP2 ($tp2Mult)", Formatters.price(signal.tp2), BullGreen)
                 KvRow("المخاطرة R", "\$${Formatters.price(signal.risk)}", TextSecondary)
                 if (signal.beHit) {
                     Text(
@@ -880,7 +1034,13 @@ private fun FeedHealthCard(state: MainUiState, diagAt: Long) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(Icons.Outlined.Info, null, tint = TextMuted, modifier = Modifier.size(16.dp))
-                Text("صحة مصدر البيانات (MQL5)", style = MaterialTheme.typography.titleSmall, color = TextSecondary)
+                Text(
+                    text = "صحة مصدر البيانات (${snap.activeSourceLabel})",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             if (snap.feedOutage) {
@@ -905,10 +1065,10 @@ private fun FeedHealthCard(state: MainUiState, diagAt: Long) {
             }
 
             val diagSummary = when {
-                diagAt == 0L -> "بانتظار أول دورة جلب من MQL5…"
+                diagAt == 0L -> "بانتظار أول دورة جلب للشموع…"
                 d.marketClosedWeekend -> "السوق مغلق (عطلة نهاية الأسبوع) — فحص الفتح كل 10 ثوانٍ لحماية PDH/PDL."
                 d.error.isNotEmpty() -> "خطأ: ${d.error} · الساعة ${Formatters.serverClock(diagAt, off)} · يعيد المحاولة فوراً"
-                else -> "HTTP ${d.status} · ${Formatters.serverClock(diagAt, off)} · قراءة كاملة ${Formatters.kb(d.bytesRead)}"
+                else -> "HTTP ${d.status} · ${Formatters.serverClock(diagAt, off)} · حجم ${Formatters.kb(d.bytesRead)}"
             }
 
             Text(

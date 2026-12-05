@@ -8,12 +8,17 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AppStore
 import com.example.data.Candle
 import com.example.data.FetchDiag
-import com.example.data.Mql5Feed
+import com.example.data.MarketFeedManager
 import com.example.data.ScannerSettings
 import com.example.data.SignalFilter
+import com.example.data.StrategyType
 import com.example.data.SweepSnapshot
 import com.example.data.TelegramClient
 import com.example.data.TelegramSubscriber
+import com.example.engine.AdvisorReport
+import com.example.engine.LocalQuantitativeAdvisor
+import com.example.engine.ScalpStrategyEngine
+import com.example.engine.StrategyAdvisor
 import com.example.engine.SweepEngine
 import com.example.service.EngineService
 import com.example.service.ScannerRuntime
@@ -55,6 +60,7 @@ data class MainUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appCtx: Context = application.applicationContext
     private val store = AppStore(appCtx)
+    private val strategyAdvisor: StrategyAdvisor = LocalQuantitativeAdvisor()
 
     private val _uiState = MutableStateFlow(
         MainUiState(
@@ -97,23 +103,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // Seed persisted history on IO thread before first service cycle finishes
         viewModelScope.launch(Dispatchers.IO) {
-            val feed = Mql5Feed(File(appCtx.filesDir, Mql5Feed.STORE_FILE_NAME))
-            val savedCandles = feed.series1m()
+            val savedCandles = MarketFeedManager(appCtx.filesDir).cachedSeries1m()
             if (savedCandles.isNotEmpty() && ScannerRuntime.candles1m.value.isEmpty()) {
                 ScannerRuntime.updateCandles1m(savedCandles)
             }
             val jFile = File(appCtx.filesDir, EngineService.JOURNAL_FILE)
-            if (jFile.exists() && ScannerRuntime.snapshot.value.history.isEmpty()) {
+            val sFile = File(appCtx.filesDir, EngineService.SCALP_JOURNAL_FILE)
+            if ((jFile.exists() || sFile.exists()) && ScannerRuntime.snapshot.value.history.isEmpty()) {
+                val st = store.loadSettings()
                 val engine = SweepEngine().apply {
-                    configure(store.loadSettings())
-                    journalFromText(jFile.readText())
+                    configure(st)
+                    if (jFile.exists()) journalFromText(jFile.readText())
                 }
+                val scalpEngine = ScalpStrategyEngine().apply {
+                    configure(st)
+                    if (sFile.exists()) journalFromText(sFile.readText())
+                }
+                val activeList = listOfNotNull(engine.activeSignal()) + scalpEngine.activeSignals()
+                val merged = (engine.history() + scalpEngine.history()).sortedByDescending { it.triggerAtMs }
                 val curSnap = ScannerRuntime.snapshot.value
                 ScannerRuntime.updateSnapshot(
                     curSnap.copy(
-                        activeSignal = engine.activeSignal(),
-                        history = engine.history().reversed(),
-                        stats = engine.stats()
+                        activeSignals = activeList,
+                        activeSignal = activeList.firstOrNull(),
+                        history = merged,
+                        stats = SweepEngine.computeCombinedStats(merged)
                     )
                 )
             }
@@ -213,6 +227,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             manualDayIdx = null
         )
         saveSettings(updated)
+    }
+
+    fun analyzeStrategiesNow(): AdvisorReport =
+        strategyAdvisor.analyze(_uiState.value.snapshot, _uiState.value.nowUtcMs)
+
+    fun applyRecommendedStrategies(selected: Set<StrategyType>, label: String = "تم تفعيل الاستراتيجيات المختارة ✓") {
+        val updated = _uiState.value.settings.withEnabledStrategies(selected)
+        val saved = store.saveSettings(updated)
+        _uiState.update {
+            it.copy(
+                settings = saved,
+                saveBannerMessage = label
+            )
+        }
+        if (saved.enabled && EngineService.running) {
+            EngineService.sendControlAction(appCtx, EngineService.ACTION_REFRESH_CONFIG)
+        }
+        viewModelScope.launch {
+            delay(2_800L)
+            _uiState.update { it.copy(saveBannerMessage = "") }
+        }
     }
 
     fun syncTelegramChatId(currentDraft: ScannerSettings, onSynced: (String) -> Unit) {

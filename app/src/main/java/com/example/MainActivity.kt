@@ -304,6 +304,12 @@ private fun GoldSweepApp(
                     1 -> SignalsScreen(
                         state = state,
                         onSelectFilter = viewModel::setSignalFilter,
+                        onApplyRecommended = { set ->
+                            viewModel.applyRecommendedStrategies(
+                                set,
+                                "تم تفعيل أفضل ${set.size} استراتيجيات حسب المحلل الذكي ✓"
+                            )
+                        },
                         onExportCsv = {
                             scope.launch {
                                 val f = viewModel.createExportFile(asJson = false)

@@ -5,6 +5,8 @@ import com.example.data.JournalStats
 import com.example.data.Mql5Feed
 import com.example.data.ScannerSettings
 import com.example.data.SignalStatus
+import com.example.data.StrategyStat
+import com.example.data.StrategyType
 import com.example.data.SweepEvent
 import com.example.data.SweepSignal
 import com.example.data.TrendTag
@@ -33,6 +35,8 @@ class SweepEngine {
 
     private var offsetHours: Int = 2
     private var brokerOffset: Double = 0.0
+    private var enableDawnSweep: Boolean = true
+    private var minQualityScore: Int = 0
     private var minSweepAtrMult: Double = 0.0
     private var maxSpread: Double = 0.0
     private var primeOnly: Boolean = false
@@ -53,6 +57,7 @@ class SweepEngine {
     private var prevDayBars: Int = 0
     private var prevDayIdx: Long = Long.MIN_VALUE
     private var manualBootstrapActive: Boolean = false
+    private var autoHistoryPdhPdl: Boolean = false
 
     private var sweepDown: Boolean = false
     private var sweepUp: Boolean = false
@@ -80,6 +85,8 @@ class SweepEngine {
         val offsetChanged = clean.serverOffsetHours != offsetHours
         offsetHours = clean.serverOffsetHours
         brokerOffset = clean.brokerOffset
+        enableDawnSweep = clean.enableDawnSweep
+        minQualityScore = clean.minQualityScore
         minSweepAtrMult = clean.minSweepAtrMult
         maxSpread = clean.maxSpread
         primeOnly = clean.primeOnly
@@ -139,6 +146,7 @@ class SweepEngine {
             prevDayIdx = Long.MIN_VALUE
         }
         manualBootstrapActive = false
+        autoHistoryPdhPdl = false
         sweepDown = false
         sweepUp = false
         sweepDownExtreme = Double.NaN
@@ -149,6 +157,51 @@ class SweepEngine {
         bucket5Start = -1L
         bucket5Close = Double.NaN
         skipReason = ""
+    }
+
+    /**
+     * Auto-populates PDH/PDL from an instant Day1 kline fetched by MarketFeedManager
+     * whenever fewer than MIN_PREV_DAY_BARS of local 1m history exist and no manual override is active.
+     */
+    @Synchronized
+    fun applyAutoDailyRef(high: Double, low: Double) {
+        if (!high.isFinite() || !low.isFinite() || high <= low) return
+        if (prevDayBars >= MIN_PREV_DAY_BARS || manualBootstrapActive) return
+        val changed = pdh != high || pdl != low || !autoHistoryPdhPdl
+        pdh = high
+        pdl = low
+        autoHistoryPdhPdl = true
+        if (changed && curDay != Long.MIN_VALUE && recent.isNotEmpty()) {
+            // Re-scan today's 00:00–06:00 server candles against the newly received PDH/PDL
+            sweepDown = false
+            sweepUp = false
+            sweepDownExtreme = Double.NaN
+            sweepUpExtreme = Double.NaN
+            sweepDownAt = 0L
+            sweepUpAt = 0L
+            for (c in recent) {
+                if (dayIndexOf(c.t) != curDay) continue
+                if (todOf(c.t) >= 6 * HOUR_MS) break
+                if (c.l < pdl) {
+                    if (!sweepDown) {
+                        sweepDown = true
+                        sweepDownAt = c.t
+                        sweepDownExtreme = c.l
+                    } else if (c.l < sweepDownExtreme) {
+                        sweepDownExtreme = c.l
+                    }
+                }
+                if (c.h > pdh) {
+                    if (!sweepUp) {
+                        sweepUp = true
+                        sweepUpAt = c.t
+                        sweepUpExtreme = c.h
+                    } else if (c.h > sweepUpExtreme) {
+                        sweepUpExtreme = c.h
+                    }
+                }
+            }
+        }
     }
 
     private fun applyManualBootstrapIfNeeded() {
@@ -168,8 +221,10 @@ class SweepEngine {
             pdh = mH
             pdl = mL
             manualBootstrapActive = true
+            autoHistoryPdhPdl = false
         } else if (prevDayBars >= MIN_PREV_DAY_BARS) {
             manualBootstrapActive = false
+            autoHistoryPdhPdl = false
         }
     }
 
@@ -225,7 +280,8 @@ class SweepEngine {
                 prevDayBars = dayBars
                 prevDayIdx = curDay
                 manualBootstrapActive = false
-            } else if (prevDayIdx < curDay - 4) {
+                autoHistoryPdhPdl = false
+            } else if (prevDayIdx < curDay - 4 && !autoHistoryPdhPdl) {
                 // Only update partial count if we don't already hold a fresher full day
                 pdh = dayHigh
                 pdl = dayLow
@@ -312,12 +368,13 @@ class SweepEngine {
 
     private fun isArmed(): Boolean {
         val validLevels = !pdh.isNaN() && !pdl.isNaN() && pdh > pdl
-        return validLevels && (prevDayBars >= MIN_PREV_DAY_BARS || manualBootstrapActive)
+        return validLevels && (prevDayBars >= MIN_PREV_DAY_BARS || manualBootstrapActive || autoHistoryPdhPdl)
     }
 
     /* ---------------- Trigger Evaluation ---------------- */
 
     private fun evaluateTrigger(b5Start: Long, b5Close: Double, events: MutableList<SweepEvent>) {
+        if (!enableDawnSweep) return
         if (active != null || signalToday || !isArmed()) return
         if (dayIndexOf(b5Start) != curDay) return
 
@@ -388,6 +445,27 @@ class SweepEngine {
         }
 
         val trend = computeH1TrendTag(b5Start, rawEntry, isLong)
+        val depthRatio = (depth / atr).coerceIn(0.0, 2.0)
+        var score = 62
+        if (isPrime) score += 14
+        if (trend == TrendTag.WITH_TREND) score += 12
+        score += (depthRatio * 5.0).toInt().coerceIn(0, 10)
+        if (lastSpread > 0.0 && lastSpread <= 0.45) score += 2
+        val quality = score.coerceIn(10, 99)
+
+        if (minQualityScore > 0 && quality < minQualityScore) {
+            skipReason = "مستبعد بفلتر الجودة ($quality < $minQualityScore)"
+            return
+        }
+
+        val reason = String.format(
+            Locale.US,
+            "كنس %s اليوم السابق (%.2f) بعمق $%.2f ثم استرداد M5",
+            if (isLong) "قاع" else "قمة",
+            ref + brokerOffset,
+            depth
+        )
+
         val sig = SweepSignal(
             id = "${curDay}-${if (isLong) "L" else "S"}",
             dayIdx = curDay,
@@ -406,7 +484,10 @@ class SweepEngine {
             triggerAtMs = b5Start + 5 * MIN_MS,
             triggerCandleT = b5Start,
             spreadAtSignal = lastSpread,
-            trendTag = trend
+            trendTag = trend,
+            strategy = StrategyType.DAWN_SWEEP,
+            qualityScore = quality,
+            reasonAr = reason
         )
 
         skipReason = ""
@@ -564,6 +645,7 @@ class SweepEngine {
     @Synchronized fun prevDayBars(): Int = prevDayBars
     @Synchronized fun armed(): Boolean = isArmed()
     @Synchronized fun isManualBootstrapActive(): Boolean = manualBootstrapActive
+    @Synchronized fun isAutoHistoryPdhPdl(): Boolean = autoHistoryPdhPdl
     @Synchronized fun sweepDown(): Boolean = sweepDown
     @Synchronized fun sweepUp(): Boolean = sweepUp
     @Synchronized fun skipReason(): String = skipReason
@@ -589,68 +671,7 @@ class SweepEngine {
     }
 
     @Synchronized
-    fun stats(): JournalStats {
-        var resolved = 0
-        var wins = 0
-        var totalR = 0.0
-        var totalBeR = 0.0
-        var peakR = 0.0
-        var maxDdR = 0.0
-        var primeCount = 0
-        var primeR = 0.0
-        var nonPrimeCount = 0
-        var nonPrimeR = 0.0
-        var longCount = 0
-        var longR = 0.0
-        var shortCount = 0
-        var shortR = 0.0
-
-        for (s in history) {
-            if (s.status == SignalStatus.ACTIVE) continue
-            resolved++
-            val r = if (s.resultR.isFinite()) s.resultR else 0.0
-            val beR = if (s.beResultR.isFinite()) s.beResultR else r
-            if (r > 0.0) wins++
-            totalR += r
-            totalBeR += beR
-            if (totalR > peakR) peakR = totalR
-            val dd = peakR - totalR
-            if (dd > maxDdR) maxDdR = dd
-
-            if (s.prime) {
-                primeCount++
-                primeR += r
-            } else {
-                nonPrimeCount++
-                nonPrimeR += r
-            }
-            if (s.isLong) {
-                longCount++
-                longR += r
-            } else {
-                shortCount++
-                shortR += r
-            }
-        }
-        val wr = if (resolved > 0) Math.round(1000.0 * wins / resolved) / 10.0 else 0.0
-        return JournalStats(
-            signals = history.size,
-            resolved = resolved,
-            wins = wins,
-            winRate = wr,
-            totalR = round2(totalR),
-            totalBeR = round2(totalBeR),
-            maxDrawdownR = round2(maxDdR),
-            primeCount = primeCount,
-            primeR = round2(primeR),
-            nonPrimeCount = nonPrimeCount,
-            nonPrimeR = round2(nonPrimeR),
-            longCount = longCount,
-            longR = round2(longR),
-            shortCount = shortCount,
-            shortR = round2(shortR)
-        )
-    }
+    fun stats(): JournalStats = computeCombinedStats(history)
 
     /* ---------------- Frozen Previous-Day Persistence ---------------- */
 
@@ -683,89 +704,22 @@ class SweepEngine {
         }
     }
 
-    /* ---------------- Journal Persistence (v2, backward-compatible with v1) ---------------- */
+    /* ---------------- Journal Persistence (v3, backward-compatible with v1/v2) ---------------- */
 
     @Synchronized
-    fun journalToText(): String {
-        val sb = StringBuilder()
-        for (s in history) {
-            sb.append(s.id).append('|')
-                .append(s.dayIdx).append('|')
-                .append(s.dateStr).append('|')
-                .append(if (s.isLong) "L" else "S").append('|')
-                .append(s.rawEntry).append('|')
-                .append(s.rawSl).append('|')
-                .append(s.rawTp1).append('|')
-                .append(s.rawTp2).append('|')
-                .append(s.risk).append('|')
-                .append(s.sweepDepth).append('|')
-                .append(s.sweptExtreme).append('|')
-                .append(s.refLevel).append('|')
-                .append(if (s.prime) 1 else 0).append('|')
-                .append(s.triggerAtMs).append('|')
-                .append(s.triggerCandleT).append('|')
-                .append(if (s.tp1Hit) 1 else 0).append('|')
-                .append(s.status.code).append('|')
-                .append(if (s.rawExitPrice.isNaN()) "" else s.rawExitPrice.toString()).append('|')
-                .append(if (s.resultR.isNaN()) "" else s.resultR.toString()).append('|')
-                .append(s.resolvedAtMs).append('|')
-                // v2 columns
-                .append(s.brokerOffsetAtSignal).append('|')
-                .append(s.spreadAtSignal).append('|')
-                .append(s.trendTag.code).append('|')
-                .append(s.beStatus).append('|')
-                .append(if (s.beResultR.isNaN()) "" else s.beResultR.toString()).append('|')
-                .append(if (s.beHit) 1 else 0)
-                .append('\n')
-        }
-        return sb.toString()
-    }
+    fun journalToText(): String = serializeSignals(history)
 
     @Synchronized
     fun journalFromText(text: String?) {
         if (text.isNullOrBlank()) return
+        val loaded = deserializeSignals(text)
         history.clear()
         signalDays.clear()
         active = null
-        for (line in text.split("\n")) {
-            val p = line.trim().split("|")
-            if (p.size < 20) continue
-            try {
-                val status = SignalStatus.fromCode(p[16])
-                val resR = if (p[18].isEmpty()) Double.NaN else p[18].toDouble()
-                val s = SweepSignal(
-                    id = p[0],
-                    dayIdx = p[1].toLong(),
-                    dateStr = p[2],
-                    isLong = p[3] == "L",
-                    rawEntry = p[4].toDouble(),
-                    rawSl = p[5].toDouble(),
-                    rawTp1 = p[6].toDouble(),
-                    rawTp2 = p[7].toDouble(),
-                    risk = p[8].toDouble(),
-                    sweepDepth = p[9].toDouble(),
-                    sweptExtreme = p[10].toDouble(),
-                    refLevel = p[11].toDouble(),
-                    prime = p[12] == "1",
-                    triggerAtMs = p[13].toLong(),
-                    triggerCandleT = p[14].toLong(),
-                    tp1Hit = p[15] == "1",
-                    status = status,
-                    rawExitPrice = if (p[17].isEmpty()) Double.NaN else p[17].toDouble(),
-                    resultR = resR,
-                    resolvedAtMs = p[19].toLong(),
-                    brokerOffsetAtSignal = if (p.size > 20 && p[20].isNotEmpty()) p[20].toDouble() else 0.0,
-                    spreadAtSignal = if (p.size > 21 && p[21].isNotEmpty()) p[21].toDouble() else 0.0,
-                    trendTag = if (p.size > 22) TrendTag.fromCode(p[22]) else TrendTag.UNKNOWN,
-                    beStatus = if (p.size > 23 && p[23].isNotEmpty()) p[23] else status.code,
-                    beResultR = if (p.size > 24 && p[24].isNotEmpty()) p[24].toDouble() else resR,
-                    beHit = p.size > 25 && p[25] == "1"
-                )
-                history.add(s)
-                signalDays.add(s.dayIdx)
-                if (s.status == SignalStatus.ACTIVE) active = s
-            } catch (_: Exception) {
-            }
+        for (s in loaded) {
+            history.add(s)
+            signalDays.add(s.dayIdx)
+            if (s.status == SignalStatus.ACTIVE) active = s
         }
         while (history.size > 300) history.removeAt(0)
     }
@@ -806,11 +760,196 @@ class SweepEngine {
             return String.format(Locale.US, "%04d-%02d-%02d", year, m, d)
         }
 
+        fun serializeSignals(signals: List<SweepSignal>): String {
+            val sb = StringBuilder()
+            for (s in signals) {
+                val safeReason = s.reasonAr.replace('|', '/').replace('\n', ' ').replace('\r', ' ')
+                sb.append(s.id).append('|')
+                    .append(s.dayIdx).append('|')
+                    .append(s.dateStr).append('|')
+                    .append(if (s.isLong) "L" else "S").append('|')
+                    .append(s.rawEntry).append('|')
+                    .append(s.rawSl).append('|')
+                    .append(s.rawTp1).append('|')
+                    .append(s.rawTp2).append('|')
+                    .append(s.risk).append('|')
+                    .append(s.sweepDepth).append('|')
+                    .append(s.sweptExtreme).append('|')
+                    .append(s.refLevel).append('|')
+                    .append(if (s.prime) 1 else 0).append('|')
+                    .append(s.triggerAtMs).append('|')
+                    .append(s.triggerCandleT).append('|')
+                    .append(if (s.tp1Hit) 1 else 0).append('|')
+                    .append(s.status.code).append('|')
+                    .append(if (s.rawExitPrice.isNaN()) "" else s.rawExitPrice.toString()).append('|')
+                    .append(if (s.resultR.isNaN()) "" else s.resultR.toString()).append('|')
+                    .append(s.resolvedAtMs).append('|')
+                    // v2 columns
+                    .append(s.brokerOffsetAtSignal).append('|')
+                    .append(s.spreadAtSignal).append('|')
+                    .append(s.trendTag.code).append('|')
+                    .append(s.beStatus).append('|')
+                    .append(if (s.beResultR.isNaN()) "" else s.beResultR.toString()).append('|')
+                    .append(if (s.beHit) 1 else 0).append('|')
+                    // v3 columns
+                    .append(s.strategy.code).append('|')
+                    .append(s.qualityScore).append('|')
+                    .append(safeReason)
+                    .append('\n')
+            }
+            return sb.toString()
+        }
+
+        fun deserializeSignals(text: String?): List<SweepSignal> {
+            if (text.isNullOrBlank()) return emptyList()
+            val out = ArrayList<SweepSignal>()
+            for (line in text.split("\n")) {
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                val p = trimmed.split("|")
+                if (p.size < 20) continue
+                try {
+                    val status = SignalStatus.fromCode(p[16])
+                    val resR = if (p[18].isEmpty()) Double.NaN else p[18].toDouble()
+                    val s = SweepSignal(
+                        id = p[0],
+                        dayIdx = p[1].toLong(),
+                        dateStr = p[2],
+                        isLong = p[3] == "L",
+                        rawEntry = p[4].toDouble(),
+                        rawSl = p[5].toDouble(),
+                        rawTp1 = p[6].toDouble(),
+                        rawTp2 = p[7].toDouble(),
+                        risk = p[8].toDouble(),
+                        sweepDepth = p[9].toDouble(),
+                        sweptExtreme = p[10].toDouble(),
+                        refLevel = p[11].toDouble(),
+                        prime = p[12] == "1",
+                        triggerAtMs = p[13].toLong(),
+                        triggerCandleT = p[14].toLong(),
+                        tp1Hit = p[15] == "1",
+                        status = status,
+                        rawExitPrice = if (p[17].isEmpty()) Double.NaN else p[17].toDouble(),
+                        resultR = resR,
+                        resolvedAtMs = p[19].toLong(),
+                        brokerOffsetAtSignal = if (p.size > 20 && p[20].isNotEmpty()) p[20].toDouble() else 0.0,
+                        spreadAtSignal = if (p.size > 21 && p[21].isNotEmpty()) p[21].toDouble() else 0.0,
+                        trendTag = if (p.size > 22) TrendTag.fromCode(p[22]) else TrendTag.UNKNOWN,
+                        beStatus = if (p.size > 23 && p[23].isNotEmpty()) p[23] else status.code,
+                        beResultR = if (p.size > 24 && p[24].isNotEmpty()) p[24].toDouble() else resR,
+                        beHit = p.size > 25 && p[25] == "1",
+                        strategy = if (p.size > 26 && p[26].isNotEmpty()) StrategyType.fromCode(p[26]) else StrategyType.DAWN_SWEEP,
+                        qualityScore = if (p.size > 27 && p[27].isNotEmpty()) p[27].toInt().coerceIn(0, 100) else 70,
+                        reasonAr = if (p.size > 28) p[28] else ""
+                    )
+                    out.add(s)
+                } catch (_: Exception) {
+                }
+            }
+            return out
+        }
+
+        fun computeCombinedStats(signals: List<SweepSignal>): JournalStats {
+            val ordered = signals.sortedBy { it.triggerAtMs }
+            var resolved = 0
+            var wins = 0
+            var totalR = 0.0
+            var totalBeR = 0.0
+            var peakR = 0.0
+            var maxDdR = 0.0
+            var primeCount = 0
+            var primeR = 0.0
+            var nonPrimeCount = 0
+            var nonPrimeR = 0.0
+            var longCount = 0
+            var longR = 0.0
+            var shortCount = 0
+            var shortR = 0.0
+
+            for (s in ordered) {
+                if (s.status == SignalStatus.ACTIVE) continue
+                resolved++
+                val r = if (s.resultR.isFinite()) s.resultR else 0.0
+                val beR = if (s.beResultR.isFinite()) s.beResultR else r
+                if (r > 0.0) wins++
+                totalR += r
+                totalBeR += beR
+                if (totalR > peakR) peakR = totalR
+                val dd = peakR - totalR
+                if (dd > maxDdR) maxDdR = dd
+
+                if (s.prime) {
+                    primeCount++
+                    primeR += r
+                } else {
+                    nonPrimeCount++
+                    nonPrimeR += r
+                }
+                if (s.isLong) {
+                    longCount++
+                    longR += r
+                } else {
+                    shortCount++
+                    shortR += r
+                }
+            }
+
+            val byStrategy = StrategyType.entries.map { st ->
+                val list = ordered.filter { it.strategy == st }
+                var sRes = 0
+                var sWin = 0
+                var sR = 0.0
+                var sBeR = 0.0
+                for (s in list) {
+                    if (s.status == SignalStatus.ACTIVE) continue
+                    sRes++
+                    val r = if (s.resultR.isFinite()) s.resultR else 0.0
+                    val beR = if (s.beResultR.isFinite()) s.beResultR else r
+                    if (r > 0.0) sWin++
+                    sR += r
+                    sBeR += beR
+                }
+                val sWr = if (sRes > 0) Math.round(1000.0 * sWin / sRes) / 10.0 else 0.0
+                StrategyStat(
+                    strategy = st,
+                    signals = list.size,
+                    resolved = sRes,
+                    wins = sWin,
+                    winRate = sWr,
+                    totalR = round2(sR),
+                    totalBeR = round2(sBeR)
+                )
+            }
+
+            val wr = if (resolved > 0) Math.round(1000.0 * wins / resolved) / 10.0 else 0.0
+            return JournalStats(
+                signals = ordered.size,
+                resolved = resolved,
+                wins = wins,
+                winRate = wr,
+                totalR = round2(totalR),
+                totalBeR = round2(totalBeR),
+                maxDrawdownR = round2(maxDdR),
+                primeCount = primeCount,
+                primeR = round2(primeR),
+                nonPrimeCount = nonPrimeCount,
+                nonPrimeR = round2(nonPrimeR),
+                longCount = longCount,
+                longR = round2(longR),
+                shortCount = shortCount,
+                shortR = round2(shortR),
+                byStrategy = byStrategy
+            )
+        }
+
         fun exportCsv(signals: List<SweepSignal>): String {
             val sb = StringBuilder()
-            sb.appendLine("id,date_server,direction,prime,trend_h1,entry,sl,tp1,tp2,risk,broker_offset,sweep_depth,ref_level,spread,tp1_hit,status,exit_price,result_r,be_status,be_result_r,trigger_utc_ms,resolved_utc_ms")
+            sb.appendLine("id,strategy,quality_score,date_server,direction,prime,trend_h1,entry,sl,tp1,tp2,risk,broker_offset,sweep_depth,ref_level,spread,tp1_hit,status,exit_price,result_r,be_status,be_result_r,trigger_utc_ms,resolved_utc_ms,reason")
             for (s in signals) {
+                val safeReason = s.reasonAr.replace("\"", "\"\"")
                 sb.append(s.id).append(',')
+                    .append(s.strategy.code).append(',')
+                    .append(s.qualityScore).append(',')
                     .append(s.dateStr).append(',')
                     .append(if (s.isLong) "LONG" else "SHORT").append(',')
                     .append(s.prime).append(',')
@@ -831,7 +970,8 @@ class SweepEngine {
                     .append(s.beStatus).append(',')
                     .append(if (s.beResultR.isNaN()) "" else fmt2(s.beResultR)).append(',')
                     .append(s.triggerAtMs).append(',')
-                    .append(s.resolvedAtMs)
+                    .append(s.resolvedAtMs).append(',')
+                    .append('"').append(safeReason).append('"')
                     .append('\n')
             }
             return sb.toString()
@@ -843,6 +983,10 @@ class SweepEngine {
                 arr.put(
                     JSONObject().apply {
                         put("id", s.id)
+                        put("strategy", s.strategy.code)
+                        put("strategyLabel", s.strategy.labelAr)
+                        put("qualityScore", s.qualityScore)
+                        put("reason", s.reasonAr)
                         put("dateServer", s.dateStr)
                         put("direction", if (s.isLong) "LONG" else "SHORT")
                         put("prime", s.prime)
@@ -869,7 +1013,7 @@ class SweepEngine {
             }
             return JSONObject().apply {
                 put("app", "Gold Sweep Scanner")
-                put("version", "2.0.0")
+                put("version", "2.1.0")
                 put("count", signals.size)
                 put("signals", arr)
             }.toString(2)

@@ -14,13 +14,17 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.example.data.AppStore
+import com.example.data.Candle
 import com.example.data.Formatters
+import com.example.data.MarketFeedManager
 import com.example.data.Mql5Feed
 import com.example.data.ScannerSettings
 import com.example.data.SweepEvent
 import com.example.data.SweepSnapshot
 import com.example.data.TelegramClient
+import com.example.engine.ScalpStrategyEngine
 import com.example.engine.SweepEngine
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,8 +55,9 @@ class EngineService : Service() {
     private var telegramBotJob: Job? = null
 
     private lateinit var store: AppStore
-    private lateinit var feed: Mql5Feed
+    private lateinit var feedManager: MarketFeedManager
     private val sweep = SweepEngine()
+    private val scalp = ScalpStrategyEngine()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var lastWakeLockRenewAt = 0L
@@ -62,6 +67,14 @@ class EngineService : Service() {
     private var outageNotified = false
     private var lastSavedPrevDay = ""
     private var lastNotifUpdateAt = 0L
+
+    @Volatile private var lastActiveSourceLabel: String = "جارٍ الاختيار…"
+    @Volatile private var lastBid: Double = 0.0
+    @Volatile private var lastAsk: Double = 0.0
+    @Volatile private var lastSpread: Double = 0.0
+    @Volatile private var lastClosedCount: Int = 0
+    @Volatile private var lastLatestCandleT: Long = 0L
+    @Volatile private var lastFormingCandle: Candle? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -89,10 +102,10 @@ class EngineService : Service() {
         }
 
         try {
-            feed = Mql5Feed(File(filesDir, Mql5Feed.STORE_FILE_NAME))
-            feed.ensureLoaded()
+            feedManager = MarketFeedManager(filesDir)
+            feedManager.ensureLoaded()
         } catch (e: Exception) {
-            store.svcError("Mql5Feed init", e)
+            store.svcError("MarketFeedManager init", e)
         }
 
         try {
@@ -120,7 +133,12 @@ class EngineService : Service() {
             ACTION_REFRESH_CONFIG -> {
                 val st = store.loadSettings()
                 sweep.configure(st)
-                publishSnapshot(connected = ScannerRuntime.snapshot.value.connected, marketClosed = ScannerRuntime.snapshot.value.marketClosedWeekend, st = st)
+                scalp.configure(st)
+                publishSnapshot(
+                    connected = ScannerRuntime.snapshot.value.connected,
+                    marketClosed = ScannerRuntime.snapshot.value.marketClosedWeekend,
+                    st = st
+                )
             }
         }
 
@@ -171,7 +189,7 @@ class EngineService : Service() {
         }
     }
 
-    private fun updateOngoingNotification(paused: Boolean, price: Double, weekend: Boolean) {
+    private fun updateOngoingNotification(paused: Boolean, price: Double, weekend: Boolean, sourceLabel: String) {
         if (!foregroundActive) return
         val now = System.currentTimeMillis()
         if (now - lastNotifUpdateAt < 10_000L) return
@@ -180,8 +198,8 @@ class EngineService : Service() {
             val subtitle = when {
                 paused -> "متوقف مؤقتاً — اضغط استئناف للمتابعة"
                 weekend -> "السوق مغلق (عطلة نهاية الأسبوع) — يستأنف الأحد 22:00 UTC"
-                price > 0.0 -> "XAUUSD: ${Formatters.price(price)} · مراقبة كنس الفجر نشطة"
-                else -> "مراقبة كنس فجر XAUUSD نشطة في الخلفية"
+                price > 0.0 -> "XAU: ${Formatters.price(price)} · $sourceLabel"
+                else -> "مراقبة الذهب متعددة الاستراتيجيات نشطة"
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             nm.notify(
@@ -195,31 +213,48 @@ class EngineService : Service() {
     private fun startPollLoop() {
         pollJob?.cancel()
         pollJob = serviceScope.launch {
-            store.svcLog("fetch loop started")
+            store.svcLog("fetch loop started (multi-source)")
             // Seed initial UI snapshot immediately from disk history
             val initSettings = store.loadSettings()
             sweep.configure(initSettings)
-            if (::feed.isInitialized) {
-                val closed = feed.closedSeries()
-                if (closed.isNotEmpty()) {
+            scalp.configure(initSettings)
+            if (::feedManager.isInitialized) {
+                val cached = feedManager.cachedSeries1m()
+                if (cached.isNotEmpty()) {
+                    val lastPrice = cached.last().c
+                    lastBid = lastPrice
+                    lastAsk = lastPrice
+                    lastClosedCount = cached.size
+                    lastLatestCandleT = cached.last().t
+                    val now = System.currentTimeMillis()
                     sweep.onData(
-                        closed1m = closed,
-                        lastPrice = feed.lastBid(),
-                        nowMs = System.currentTimeMillis(),
-                        spread = feed.lastSpread(),
+                        closed1m = cached,
+                        lastPrice = lastPrice,
+                        nowMs = now,
+                        spread = 0.0,
                         allowHistoricalTriggerEmit = false
                     )
-                    ScannerRuntime.updateCandles1m(feed.series1m())
+                    scalp.onData(
+                        closed1m = cached,
+                        nowMs = now,
+                        spread = 0.0,
+                        allowEmit = false
+                    )
+                    ScannerRuntime.updateCandles1m(cached)
                 }
             }
-            publishSnapshot(connected = false, marketClosed = Mql5Feed.isWeekendClosedUtc(System.currentTimeMillis()), st = initSettings)
+            publishSnapshot(
+                connected = false,
+                marketClosed = Mql5Feed.isWeekendClosedUtc(System.currentTimeMillis()),
+                st = initSettings
+            )
 
             while (isActive) {
                 renewWakeLockIfNeeded(force = false)
                 val st = store.loadSettings()
                 val paused = store.isPaused()
 
-                if (!st.enabled || paused || !::feed.isInitialized) {
+                if (!st.enabled || paused || !::feedManager.isInitialized) {
                     publishSnapshot(
                         connected = ScannerRuntime.snapshot.value.connected,
                         marketClosed = Mql5Feed.isWeekendClosedUtc(System.currentTimeMillis()),
@@ -230,42 +265,80 @@ class EngineService : Service() {
                 }
 
                 val cycleStart = SystemClock.elapsedRealtime()
-                val result = try {
-                    feed.pollCycle()
+                val nowMs = System.currentTimeMillis()
+                val outcome = try {
+                    feedManager.poll(st.feedSource, st.customFeedUrl, nowMs)
                 } catch (e: Exception) {
-                    Log.w(TAG, "pollCycle exception", e)
+                    Log.w(TAG, "feedManager.poll exception", e)
                     delay(1_000L)
                     continue
                 }
 
-                store.saveFetchDiag(result.diag)
-                ScannerRuntime.updateFetchDiag(result.diag)
-                handleOutageTracking(result.ok, result.marketClosedWeekend, st)
+                lastActiveSourceLabel = outcome.activeSourceLabel
+                if (outcome.bid.isFinite() && outcome.bid > 0.0) lastBid = outcome.bid
+                if (outcome.ask.isFinite() && outcome.ask > 0.0) lastAsk = outcome.ask
+                if (outcome.spread.isFinite() && outcome.spread >= 0.0) lastSpread = outcome.spread
+                lastClosedCount = outcome.closed1m.size
+                lastLatestCandleT = outcome.closed1m.lastOrNull()?.t ?: lastLatestCandleT
+                lastFormingCandle = outcome.formingCandle
+
+                store.saveFetchDiag(outcome.diag)
+                ScannerRuntime.updateFetchDiag(outcome.diag)
+                handleOutageTracking(outcome.ok, outcome.marketClosedWeekend, outcome.activeSourceLabel, st)
 
                 sweep.configure(st)
-                val events = sweep.onData(
-                    closed1m = feed.closedSeries(),
-                    lastPrice = feed.lastBid(),
-                    nowMs = System.currentTimeMillis(),
-                    spread = feed.lastSpread(),
-                    allowHistoricalTriggerEmit = false
-                )
+                scalp.configure(st)
 
-                savePrevDayIfChanged()
-                if (events.isNotEmpty()) {
-                    saveJournalAtomic()
-                    for (ev in events) {
-                        handleEvent(ev, st)
-                    }
+                outcome.dailyRef?.let { ref ->
+                    sweep.applyAutoDailyRef(ref.prevDayHigh, ref.prevDayLow)
                 }
 
-                ScannerRuntime.updateCandles1m(feed.series1m())
-                publishSnapshot(connected = result.ok, marketClosed = result.marketClosedWeekend, st = st)
-                updateOngoingNotification(paused = false, price = feed.lastBid(), weekend = result.marketClosedWeekend)
+                val sweepEvents = if (outcome.closed1m.isNotEmpty()) {
+                    sweep.onData(
+                        closed1m = outcome.closed1m,
+                        lastPrice = if (outcome.bid.isFinite()) outcome.bid else lastBid,
+                        nowMs = nowMs,
+                        spread = outcome.spread,
+                        allowHistoricalTriggerEmit = false
+                    )
+                } else emptyList()
+
+                val scalpEvents = if (outcome.closed1m.isNotEmpty()) {
+                    scalp.onData(
+                        closed1m = outcome.closed1m,
+                        nowMs = nowMs,
+                        spread = outcome.spread,
+                        allowEmit = true
+                    )
+                } else emptyList()
+
+                savePrevDayIfChanged()
+                if (sweepEvents.isNotEmpty()) {
+                    saveSweepJournalAtomic()
+                }
+                if (scalpEvents.isNotEmpty()) {
+                    saveScalpJournalAtomic()
+                }
+                val allEvents = sweepEvents + scalpEvents
+                for (ev in allEvents) {
+                    handleEvent(ev, st)
+                }
+
+                if (outcome.all1m.isNotEmpty()) {
+                    ScannerRuntime.updateCandles1m(outcome.all1m)
+                }
+                publishSnapshot(connected = outcome.ok, marketClosed = outcome.marketClosedWeekend, st = st)
+                val displayPrice = if (lastBid > 0.0) lastBid + st.brokerOffset else 0.0
+                updateOngoingNotification(
+                    paused = false,
+                    price = displayPrice,
+                    weekend = outcome.marketClosedWeekend,
+                    sourceLabel = outcome.activeSourceLabel
+                )
 
                 // Latency-compensated fixed cadence for maximum tick accuracy
                 val elapsed = SystemClock.elapsedRealtime() - cycleStart
-                val targetDelay = if (result.backoffMs > 0L) result.backoffMs else st.pollIntervalSec * 1000L
+                val targetDelay = if (outcome.backoffMs > 0L) outcome.backoffMs else st.pollIntervalSec * 1000L
                 val sleepMs = (targetDelay - elapsed).coerceAtLeast(350L)
                 delay(sleepMs)
             }
@@ -273,12 +346,9 @@ class EngineService : Service() {
     }
 
     private fun publishSnapshot(connected: Boolean, marketClosed: Boolean, st: ScannerSettings) {
-        val closedCount = if (::feed.isInitialized) feed.closedCount() else 0
-        val latestT = if (::feed.isInitialized) feed.closedSeries().lastOrNull()?.t ?: 0L else 0L
-        val bid = if (::feed.isInitialized && feed.lastBid().isFinite()) feed.lastBid() else 0.0
-        val ask = if (::feed.isInitialized && feed.lastAsk().isFinite()) feed.lastAsk() else 0.0
-        val spread = if (::feed.isInitialized) feed.lastSpread() else 0.0
-        val forming = if (::feed.isInitialized) feed.formingCandle() else null
+        val activeList = listOfNotNull(sweep.activeSignal()) + scalp.activeSignals()
+        val mergedHistory = (sweep.history() + scalp.history()).sortedByDescending { it.triggerAtMs }
+        val combinedStats = SweepEngine.computeCombinedStats(mergedHistory)
 
         val curDay = sweep.curDay()
         val snap = SweepSnapshot(
@@ -286,18 +356,20 @@ class EngineService : Service() {
             connected = connected,
             paused = store.isPaused(),
             marketClosedWeekend = marketClosed,
-            price = bid,
-            ask = ask,
-            spread = spread,
+            activeSourceLabel = lastActiveSourceLabel,
+            price = lastBid,
+            ask = lastAsk,
+            spread = lastSpread,
             serverOffsetHours = st.serverOffsetHours,
             brokerOffset = st.brokerOffset,
-            closedCandles = closedCount,
-            latestCandleT = latestT,
+            closedCandles = lastClosedCount,
+            latestCandleT = lastLatestCandleT,
             feedOutage = store.isFeedOutage(),
-            formingCandle = forming,
-            phase = sweep.phase(marketClosed),
+            formingCandle = lastFormingCandle,
+            phase = if (activeList.isNotEmpty()) "ACTIVE" else sweep.phase(marketClosed),
             armed = sweep.armed(),
             manualBootstrapActive = sweep.isManualBootstrapActive(),
+            autoHistoryPdhPdl = sweep.isAutoHistoryPdhPdl(),
             dateStr = if (curDay == Long.MIN_VALUE) "" else SweepEngine.dateStrOf(curDay),
             earlyHigh = sweep.earlyHigh(),
             earlyLow = sweep.earlyLow(),
@@ -305,13 +377,27 @@ class EngineService : Service() {
             pdh = sweep.pdh(),
             pdl = sweep.pdl(),
             prevDayBars = sweep.prevDayBars(),
+            asiaHigh = scalp.asiaHigh(),
+            asiaLow = scalp.asiaLow(),
+            trendBiasAr = scalp.trendBiasAr(),
+            rsi5m = scalp.rsi5m(),
+            atr15m = scalp.atr15m(),
+            vwap = scalp.vwap(),
+            ema200 = scalp.ema200(),
+            cvdBiasAr = scalp.cvdBiasAr(),
+            profilePoc = scalp.profilePoc(),
+            profileVah = scalp.profileVah(),
+            profileVal = scalp.profileVal(),
+            marketRegimeAr = scalp.marketRegimeAr(),
+            trendEfficiency = scalp.trendEfficiency(),
             sweepDown = sweep.sweepDown(),
             sweepUp = sweep.sweepUp(),
             sweepDepth = sweep.sweepDepth(),
             skipReason = sweep.skipReason(),
-            activeSignal = sweep.activeSignal(),
-            history = sweep.history().reversed(),
-            stats = sweep.stats()
+            activeSignals = activeList,
+            activeSignal = activeList.firstOrNull(),
+            history = mergedHistory,
+            stats = combinedStats
         )
         ScannerRuntime.updateSnapshot(snap)
     }
@@ -329,6 +415,10 @@ class EngineService : Service() {
         if (jFile.exists()) {
             sweep.journalFromText(jFile.readText())
         }
+        val sFile = File(filesDir, SCALP_JOURNAL_FILE)
+        if (sFile.exists()) {
+            scalp.journalFromText(sFile.readText())
+        }
     }
 
     private fun savePrevDayIfChanged() {
@@ -338,8 +428,12 @@ class EngineService : Service() {
         lastSavedPrevDay = txt
     }
 
-    private fun saveJournalAtomic() {
+    private fun saveSweepJournalAtomic() {
         writeAtomic(File(filesDir, JOURNAL_FILE), sweep.journalToText())
+    }
+
+    private fun saveScalpJournalAtomic() {
+        writeAtomic(File(filesDir, SCALP_JOURNAL_FILE), scalp.journalToText())
     }
 
     private fun writeAtomic(target: File, content: String) {
@@ -361,6 +455,9 @@ class EngineService : Service() {
     private fun handleEvent(ev: SweepEvent, st: ScannerSettings) {
         val s = ev.signal
         val dirAr = if (s.isLong) "🟢 شراء LONG" else "🔴 بيع SHORT"
+        val stratTitle = "${s.strategy.emoji} ${s.strategy.labelAr}"
+        val tp1Mult = if (s.risk > 0.0) String.format(Locale.US, "%.1fR", abs(s.rawTp1 - s.rawEntry) / s.risk) else "TP1"
+        val tp2Mult = if (s.risk > 0.0) String.format(Locale.US, "%.1fR", abs(s.rawTp2 - s.rawEntry) / s.risk) else "TP2"
         val channel = if (st.soundEnabled) NotificationHelper.CHANNEL_SIGNALS else NotificationHelper.CHANNEL_SIGNALS_SILENT
 
         val title: String
@@ -369,43 +466,45 @@ class EngineService : Service() {
 
         when (ev.type) {
             SweepEngine.EV_SIGNAL -> {
-                title = "إشارة كنس الذهب — ${if (s.isLong) "شراء" else "بيع"}"
+                title = "$stratTitle — ${if (s.isLong) "شراء" else "بيع"} (⭐ ${s.qualityScore}/100)"
                 body = "$dirAr · دخول ${fmt(s.entry)} · SL ${fmt(s.sl)} · TP1 ${fmt(s.tp1)} · TP2 ${fmt(s.tp2)}" +
-                    if (s.prime) " · ⭐ ذروة" else ""
+                    if (s.prime) " · ذروة" else ""
                 tg = buildString {
-                    appendLine("🕯️ <b>ماسح كنس الذهب — إشارة جديدة</b>")
-                    append(dirAr)
-                    if (s.prime) append(" ⭐ <b>ذروة</b> (12:00–16:00 UTC)")
+                    appendLine("$stratTitle — <b>إشارة جديدة</b>")
+                    append("$dirAr · ⭐ جودة <b>${s.qualityScore}/100</b>")
+                    if (s.prime) append(" · <b>وقت الذروة</b>")
                     appendLine()
                     appendLine("الدخول: <b>${fmt(s.entry)}</b>")
                     appendLine("وقف الخسارة SL: ${fmt(s.sl)}")
-                    appendLine("الهدف الأول TP1: ${fmt(s.tp1)} (1.5R)")
-                    appendLine("الهدف الثاني TP2: ${fmt(s.tp2)} (2R)")
-                    appendLine("عمق الكنس: \$${fmt(s.sweepDepth)} خلف ${if (s.isLong) "قاع" else "قمة"} اليوم السابق (${fmt(s.refLevel)})")
+                    appendLine("الهدف الأول TP1: ${fmt(s.tp1)} ($tp1Mult)")
+                    appendLine("الهدف الثاني TP2: ${fmt(s.tp2)} ($tp2Mult)")
+                    if (s.reasonAr.isNotBlank()) {
+                        appendLine("السبب: ${s.reasonAr}")
+                    }
                     appendLine("الاتجاه (H1): ${s.trendTag.labelAr}")
-                    appendLine("التاريخ (سيرفر): ${s.dateStr}")
-                    append("إشارة تحليل فقط — للاختبار على حساب تجريبي.")
+                    appendLine("المصدر: $lastActiveSourceLabel · التاريخ: ${s.dateStr}")
+                    append("<i>إشارة تحليل فقط — للاختبار على حساب تجريبي.</i>")
                 }
             }
             SweepEngine.EV_TP1 -> {
-                title = "TP1 تحقق — كنس الذهب 🎯"
-                body = "$dirAr · وصل السعر إلى TP1 ${fmt(s.tp1)} (+1.5R) — مستمرة نحو TP2/SL"
-                tg = "🎯 <b>كنس الذهب — تحقق TP1</b>\n$dirAr · دخول ${fmt(s.entry)} · TP1 ${fmt(s.tp1)} (+1.5R)\nالمتابعة مستمرة نحو TP2 ${fmt(s.tp2)} أو SL ${fmt(s.sl)}."
+                title = "TP1 تحقق — $stratTitle 🎯"
+                body = "$dirAr · وصل السعر إلى TP1 ${fmt(s.tp1)} (+$tp1Mult) — مستمرة نحو TP2/SL"
+                tg = "🎯 <b>$stratTitle — تحقق TP1</b>\n$dirAr · دخول ${fmt(s.entry)} · TP1 ${fmt(s.tp1)} (+$tp1Mult)\nالمتابعة مستمرة نحو TP2 ${fmt(s.tp2)} أو SL ${fmt(s.sl)}."
             }
             SweepEngine.EV_TP2 -> {
-                title = "TP2 تحقق — كنس الذهب 🏆"
-                body = "$dirAr · إغلاق عند TP2 ${fmt(s.tp2)} (+2.00R)"
-                tg = "🏆 <b>كنس الذهب — تحقق TP2</b>\n$dirAr · دخول ${fmt(s.entry)} · إغلاق ${fmt(s.exitPrice)}\nالنتيجة: <b>+2.00R</b> · (نظام BE: ${fmtR(s.beResultR)})"
+                title = "TP2 تحقق — $stratTitle 🏆"
+                body = "$dirAr · إغلاق عند TP2 ${fmt(s.tp2)} (${fmtR(s.resultR)})"
+                tg = "🏆 <b>$stratTitle — تحقق TP2</b>\n$dirAr · دخول ${fmt(s.entry)} · إغلاق ${fmt(s.exitPrice)}\nالنتيجة: <b>${fmtR(s.resultR)}</b> · (نظام BE: ${fmtR(s.beResultR)})"
             }
             SweepEngine.EV_SL -> {
-                title = "SL — أُغلقت إشارة كنس الذهب"
+                title = "SL — أُغلقت إشارة $stratTitle"
                 body = "$dirAr · ضرب وقف الخسارة ${fmt(s.sl)} (−1.00R)"
-                tg = "🛑 <b>كنس الذهب — وقف الخسارة SL</b>\n$dirAr · دخول ${fmt(s.entry)} · إغلاق ${fmt(s.exitPrice)}\nالنتيجة: <b>−1.00R</b> · (نظام BE: ${fmtR(s.beResultR)})"
+                tg = "🛑 <b>$stratTitle — وقف الخسارة SL</b>\n$dirAr · دخول ${fmt(s.entry)} · إغلاق ${fmt(s.exitPrice)}\nالنتيجة: <b>−1.00R</b> · (نظام BE: ${fmtR(s.beResultR)})"
             }
             SweepEngine.EV_DAY_END -> {
-                title = "إغلاق نهاية اليوم — كنس الذهب"
+                title = "إغلاق نهاية اليوم — $stratTitle"
                 body = "$dirAr · إغلاق ${fmt(s.exitPrice)} (${fmtR(s.resultR)})"
-                tg = "🌙 <b>كنس الذهب — إغلاق نهاية اليوم</b>\n$dirAr · دخول ${fmt(s.entry)} · إغلاق ${fmt(s.exitPrice)}\nالنتيجة: <b>${fmtR(s.resultR)}</b> · (نظام BE: ${fmtR(s.beResultR)})"
+                tg = "🌙 <b>$stratTitle — إغلاق نهاية اليوم</b>\n$dirAr · دخول ${fmt(s.entry)} · إغلاق ${fmt(s.exitPrice)}\nالنتيجة: <b>${fmtR(s.resultR)}</b> · (نظام BE: ${fmtR(s.beResultR)})"
             }
             else -> return
         }
@@ -415,7 +514,7 @@ class EngineService : Service() {
         broadcastSignalTelegram(st, tg)
     }
 
-    private fun handleOutageTracking(ok: Boolean, weekendClosed: Boolean, st: ScannerSettings) {
+    private fun handleOutageTracking(ok: Boolean, weekendClosed: Boolean, sourceLabel: String, st: ScannerSettings) {
         if (weekendClosed) {
             store.setFeedOutage(false)
             lastPollOkAt = System.currentTimeMillis()
@@ -427,10 +526,10 @@ class EngineService : Service() {
             if (outageNotified) {
                 outageNotified = false
                 store.setFeedOutage(false)
-                val title = "✅ عاد مصدر البيانات MQL5"
-                val body = "نجح جلب أسعار XAUUSD من جديد — الماسح عاد لبناء الشموع ومراقبة النمط."
+                val title = "✅ عاد مصدر البيانات ($sourceLabel)"
+                val body = "نجح جلب أسعار الذهب من جديد — الماسح عاد للتحليل ومراقبة الاستراتيجيات."
                 NotificationHelper.postAlert(this, NotificationHelper.OUTAGE_NOTIF_ID, NotificationHelper.CHANNEL_SIGNALS, title, body)
-                sendOwnerTelegram(st, "✅ <b>ماسح كنس الذهب — عاد مصدر البيانات</b>\nنجح جلب أسعار XAUUSD من MQL5 من جديد.")
+                sendOwnerTelegram(st, "✅ <b>ماسح كنس الذهب — عاد مصدر البيانات</b>\nالمصدر النشط: $sourceLabel.")
             } else {
                 store.setFeedOutage(false)
             }
@@ -440,10 +539,10 @@ class EngineService : Service() {
             store.setFeedOutage(true)
             if (!outageNotified) {
                 outageNotified = true
-                val title = "⚠️ انقطاع مصدر البيانات MQL5"
-                val body = "فشل جلب أسعار XAUUSD منذ أكثر من 3 دقائق. غياب الإشارات الآن سببه البيانات وليس السوق."
+                val title = "⚠️ انقطاع مصدر البيانات"
+                val body = "فشل جلب أسعار الذهب منذ أكثر من 3 دقائق ($sourceLabel). غياب الإشارات الآن سببه البيانات وليس السوق."
                 NotificationHelper.postAlert(this, NotificationHelper.OUTAGE_NOTIF_ID, NotificationHelper.CHANNEL_SIGNALS, title, body)
-                sendOwnerTelegram(st, "⚠️ <b>ماسح كنس الذهب — انقطاع مصدر البيانات</b>\nفشل جلب أسعار XAUUSD من MQL5 منذ أكثر من 3 دقائق.")
+                sendOwnerTelegram(st, "⚠️ <b>ماسح كنس الذهب — انقطاع مصدر البيانات</b>\nفشل جلب أسعار الذهب منذ أكثر من 3 دقائق ($sourceLabel).")
             }
         }
     }
@@ -544,19 +643,30 @@ class EngineService : Service() {
         val displayPrice = if (snap.price > 0.0) fmt(snap.price + st.brokerOffset) else "—"
         val pdh = snap.pdh?.let { fmt(it + st.brokerOffset) } ?: "—"
         val pdl = snap.pdl?.let { fmt(it + st.brokerOffset) } ?: "—"
-        val act = snap.activeSignal
+        val rsi = snap.rsi5m?.let { String.format(Locale.US, "%.1f", it) } ?: "—"
+        val atr = snap.atr15m?.let { "\$${fmt(it)}" } ?: "—"
+        val pdTag = when {
+            snap.manualBootstrapActive -> " (يدوي)"
+            snap.autoHistoryPdhPdl -> " (تلقائي ✓)"
+            else -> ""
+        }
         return buildString {
-            appendLine("🕯️ <b>حالة ماسح كنس الذهب — XAUUSD</b>")
+            appendLine("🕯️ <b>حالة ماسح الذهب — XAUUSD</b>")
+            appendLine("المصدر: ${snap.activeSourceLabel}")
             appendLine("السعر الحالي: <b>$displayPrice</b>")
-            appendLine("PDH: $pdh · PDL: $pdl")
-            appendLine("الحالة: ${if (snap.armed) "مسلّح ✓" else "تجميع بيانات (${snap.prevDayBars}/${SweepEngine.MIN_PREV_DAY_BARS})"}")
-            if (act != null) {
-                val dir = if (act.isLong) "🟢 شراء LONG" else "🔴 بيع SHORT"
+            appendLine("الاتجاه: ${snap.trendBiasAr} · RSI(5M): $rsi · ATR(15M): $atr")
+            appendLine("PDH: $pdh · PDL: $pdl$pdTag")
+            appendLine("كنس الفجر: ${if (snap.armed) "مسلّح ✓" else "تجميع بيانات (${snap.prevDayBars}/${SweepEngine.MIN_PREV_DAY_BARS})"}")
+            if (snap.activeSignals.isNotEmpty()) {
                 appendLine()
-                appendLine("<b>الإشارة النشطة:</b> $dir")
-                append("دخول ${fmt(act.entry)} · SL ${fmt(act.sl)} · TP1 ${fmt(act.tp1)} · TP2 ${fmt(act.tp2)}")
+                appendLine("<b>الإشارات النشطة (${snap.activeSignals.size}):</b>")
+                for (act in snap.activeSignals) {
+                    val dir = if (act.isLong) "🟢 شراء" else "🔴 بيع"
+                    appendLine("${act.strategy.emoji} ${act.strategy.labelAr}: $dir (⭐ ${act.qualityScore})")
+                    appendLine("دخول ${fmt(act.entry)} · SL ${fmt(act.sl)} · TP1 ${fmt(act.tp1)} · TP2 ${fmt(act.tp2)}")
+                }
             } else {
-                append("لا توجد إشارة نشطة حالياً.")
+                append("لا توجد إشارات نشطة حالياً.")
             }
         }
     }
@@ -642,6 +752,7 @@ class EngineService : Service() {
         const val ACTION_REFRESH_CONFIG = "com.example.goldsweep.ACTION_REFRESH_CONFIG"
 
         const val JOURNAL_FILE = "sweep_journal.txt"
+        const val SCALP_JOURNAL_FILE = "scalp_journal.txt"
         const val PREV_DAY_FILE = "prev_day_state.txt"
 
         private const val WATCHDOG_REQUEST = 7001

@@ -106,6 +106,16 @@ class AppStore(context: Context) {
             soundEnabled = j.optBoolean("soundEnabled", true),
             telegramEnabled = j.optBoolean("telegramEnabled", false),
             telegramAutoSubscribe = j.optBoolean("telegramAutoSubscribe", true),
+            feedSource = FeedSource.fromCode(j.optString("feedSource", FeedSource.AUTO.code)),
+            customFeedUrl = j.optString("customFeedUrl", ""),
+            enableGoldPrime = j.optBoolean("enableGoldPrime", true),
+            enableSessionOrb = j.optBoolean("enableSessionOrb", true),
+            enableTrendPullback = j.optBoolean("enableTrendPullback", true),
+            enableAsianSweep = j.optBoolean("enableAsianSweep", true),
+            enableMeanReversion = j.optBoolean("enableMeanReversion", true),
+            enableSmcSd = j.optBoolean("enableSmcSd", true),
+            enableDawnSweep = j.optBoolean("enableDawnSweep", true),
+            minQualityScore = j.optInt("minQualityScore", 0),
             brokerOffset = j.optDouble("brokerOffset", 0.0),
             serverOffsetHours = j.optInt("serverOffsetHours", 2),
             pollIntervalSec = j.optInt("pollIntervalSec", 2),
@@ -128,6 +138,16 @@ class AppStore(context: Context) {
                 put("soundEnabled", clean.soundEnabled)
                 put("telegramEnabled", clean.telegramEnabled)
                 put("telegramAutoSubscribe", clean.telegramAutoSubscribe)
+                put("feedSource", clean.feedSource.code)
+                put("customFeedUrl", clean.customFeedUrl)
+                put("enableGoldPrime", clean.enableGoldPrime)
+                put("enableSessionOrb", clean.enableSessionOrb)
+                put("enableTrendPullback", clean.enableTrendPullback)
+                put("enableAsianSweep", clean.enableAsianSweep)
+                put("enableMeanReversion", clean.enableMeanReversion)
+                put("enableSmcSd", clean.enableSmcSd)
+                put("enableDawnSweep", clean.enableDawnSweep)
+                put("minQualityScore", clean.minQualityScore)
                 put("brokerOffset", clean.brokerOffset)
                 put("serverOffsetHours", clean.serverOffsetHours)
                 put("pollIntervalSec", clean.pollIntervalSec)
@@ -156,6 +176,7 @@ class AppStore(context: Context) {
                 put("at", diag.at)
                 put("lastOkAt", diag.lastOkAt)
                 put("status", diag.status)
+                put("activeSourceLabel", diag.activeSourceLabel)
                 put("error", diag.error)
                 put("lastPrice", diag.lastPrice)
                 put("ask", diag.ask)
@@ -180,6 +201,7 @@ class AppStore(context: Context) {
                 at = j.optLong("at", 0L),
                 lastOkAt = j.optLong("lastOkAt", 0L),
                 status = j.optInt("status", 0),
+                activeSourceLabel = j.optString("activeSourceLabel", "—"),
                 error = j.optString("error", ""),
                 lastPrice = j.optDouble("lastPrice", 0.0),
                 ask = j.optDouble("ask", 0.0),
